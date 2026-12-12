@@ -1,54 +1,33 @@
 
-from fastmcp import FastMCP
 import os
-import aiosqlite
-import tempfile
+import json
+from contextlib import asynccontextmanager
 
-TEMP_DIR = tempfile.gettempdir()
-DB_PATH = os.path.join(TEMP_DIR, "expenses.db")
-CATEGORIES_PATH = os.path.join(os.path.dirname(__file__), "categories.json")
+from fastmcp import FastMCP
 
-print(f"Database path: {DB_PATH}")
-
-mcp = FastMCP("ExpenseTracker")
+from database import initialize_database, get_database_client
 
 
-def init_db():
-    """Initialize the expense database."""
-
-    try:
-        import sqlite3
-
-        with sqlite3.connect(DB_PATH) as c:
-            c.execute("PRAGMA journal_mode=WAL")
-
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS expenses(
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    date TEXT NOT NULL,
-                    amount REAL NOT NULL,
-                    category TEXT NOT NULL,
-                    subcategory TEXT DEFAULT '',
-                    note TEXT DEFAULT ''
-                )
-            """)
-
-            # Test write access
-            c.execute(
-                "INSERT OR IGNORE INTO expenses(date, amount, category) "
-                "VALUES ('2000-01-01', 0, 'test')"
-            )
-            c.execute("DELETE FROM expenses WHERE category = 'test'")
-
-            print("Database initialized successfully with write access")
-
-    except Exception as e:
-        print(f"Database initialization error: {e}")
-        raise
+CATEGORIES_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "categories.json",
+)
 
 
-# Initialize database
-init_db()
+@asynccontextmanager
+async def lifespan(server):
+    """Initialize the Turso database when the server starts."""
+
+    await initialize_database()
+    print("Expense Tracker connected to Turso successfully")
+
+    yield {}
+
+
+mcp = FastMCP(
+    "ExpenseTracker",
+    lifespan=lifespan,
+)
 
 
 @mcp.tool()
@@ -62,32 +41,28 @@ async def add_expense(
     """Add a new expense entry to the database."""
 
     try:
-        async with aiosqlite.connect(DB_PATH) as c:
-            cur = await c.execute(
+        async with get_database_client() as client:
+            result = await client.execute(
                 """
-                INSERT INTO expenses(date, amount, category, subcategory, note)
+                INSERT INTO expenses(
+                    date, amount, category, subcategory, note
+                )
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (date, amount, category, subcategory, note),
             )
 
-            expense_id = cur.lastrowid
-            await c.commit()
-
             return {
                 "status": "success",
-                "id": expense_id,
+                "id": result.last_insert_rowid,
                 "message": "Expense added successfully",
             }
 
     except Exception as e:
-        if "readonly" in str(e).lower():
-            return {
-                "status": "error",
-                "message": "Database is in read-only mode. Check file permissions.",
-            }
-
-        return {"status": "error", "message": f"Database error: {str(e)}"}
+        return {
+            "status": "error",
+            "message": f"Database error: {str(e)}",
+        }
 
 
 @mcp.tool()
@@ -98,8 +73,8 @@ async def list_expenses(
     """List expense entries within an inclusive date range."""
 
     try:
-        async with aiosqlite.connect(DB_PATH) as c:
-            cur = await c.execute(
+        async with get_database_client() as client:
+            result = await client.execute(
                 """
                 SELECT id, date, amount, category, subcategory, note
                 FROM expenses
@@ -109,10 +84,18 @@ async def list_expenses(
                 (start_date, end_date),
             )
 
-            cols = [d[0] for d in cur.description]
+            columns = [
+                "id",
+                "date",
+                "amount",
+                "category",
+                "subcategory",
+                "note",
+            ]
+
             return [
-                dict(zip(cols, row))
-                for row in await cur.fetchall()
+                dict(zip(columns, row))
+                for row in result.rows
             ]
 
     except Exception as e:
@@ -131,9 +114,13 @@ async def summarize(
     """Summarize expenses by category within an inclusive date range."""
 
     try:
-        async with aiosqlite.connect(DB_PATH) as c:
+        async with get_database_client() as client:
+
             query = """
-                SELECT category, SUM(amount) AS total_amount, COUNT(*) as count
+                SELECT
+                    category,
+                    SUM(amount) AS total_amount,
+                    COUNT(*) AS count
                 FROM expenses
                 WHERE date BETWEEN ? AND ?
             """
@@ -144,14 +131,22 @@ async def summarize(
                 query += " AND category = ?"
                 params.append(category)
 
-            query += " GROUP BY category ORDER BY total_amount DESC"
+            query += """
+                GROUP BY category
+                ORDER BY total_amount DESC
+            """
 
-            cur = await c.execute(query, params)
+            result = await client.execute(query, params)
 
-            cols = [d[0] for d in cur.description]
+            columns = [
+                "category",
+                "total_amount",
+                "count",
+            ]
+
             return [
-                dict(zip(cols, row))
-                for row in await cur.fetchall()
+                dict(zip(columns, row))
+                for row in result.rows
             ]
 
     except Exception as e:
@@ -161,7 +156,10 @@ async def summarize(
         }
 
 
-@mcp.resource("expense:///categories", mime_type="application/json")
+@mcp.resource(
+    "expense:///categories",
+    mime_type="application/json",
+)
 def categories():
     """Return available expense categories."""
 
@@ -186,12 +184,17 @@ def categories():
                 return f.read()
 
         except FileNotFoundError:
-            import json
             return json.dumps(default_categories, indent=2)
 
     except Exception as e:
-        return f'{{"error": "Could not load categories: {str(e)}"}}'
+        return json.dumps({
+            "error": f"Could not load categories: {str(e)}"
+        })
 
 
 if __name__ == "__main__":
-    mcp.run(transport="http", host="0.0.0.0", port=8000)
+    mcp.run(
+        transport="http",
+        host="0.0.0.0",
+        port=8000,
+    )

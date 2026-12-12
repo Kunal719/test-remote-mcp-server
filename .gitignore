@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+test_turso_tools.py
+test_turso.py
