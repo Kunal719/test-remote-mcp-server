@@ -1,11 +1,12 @@
 
+import asyncio
 import os
 import json
 from contextlib import asynccontextmanager
 
 from fastmcp import FastMCP
 
-from database import initialize_database, get_database_client
+from database import initialize_database, get_database_client, add_expense_idempotently
 
 
 CATEGORIES_PATH = os.path.join(
@@ -32,37 +33,34 @@ mcp = FastMCP(
 
 @mcp.tool()
 async def add_expense(
+    idempotency_key: str,
     date: str,
     amount: float,
     category: str,
     subcategory: str = "",
     note: str = "",
 ):
-    """Add a new expense entry to the database."""
+    """Add a new expense with idempotency handling."""
 
     try:
-        async with get_database_client() as client:
-            result = await client.execute(
-                """
-                INSERT INTO expenses(
-                    date, amount, category, subcategory, note
-                )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (date, amount, category, subcategory, note),
-            )
+        result = await asyncio.to_thread(
+            add_expense_idempotently,
+            idempotency_key,
+            date,
+            amount,
+            category,
+            subcategory,
+            note,
+        )
 
-            return {
-                "status": "success",
-                "id": result.last_insert_rowid,
-                "message": "Expense added successfully",
-            }
+        return result
 
     except Exception as e:
         return {
             "status": "error",
             "message": f"Database error: {str(e)}",
         }
+
 
 
 @mcp.tool()

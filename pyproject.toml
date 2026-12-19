@@ -11,6 +11,7 @@ dependencies = [
     "aiosqlite>=0.22.1",
     "fastmcp>=4.1.6",
     "libsql-client>=0.3.1",
+    "turso-serverless>=0.1.0",
 ]
 
 [project.scripts]
